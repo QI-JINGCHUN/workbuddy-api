@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !darwin
 
 package auth
 
@@ -7,18 +7,21 @@ import (
 	"testing"
 )
 
-// TestDecryptSecretRejectsDPAPIOnOtherPlatform 锁定非 Windows 平台的行为：
-// dpapi: 密文必须解成**空串**，而不是原样返回密文 ——
+// TestDecryptSecretRejectsForeignCiphertext 锁定 Linux 的行为：
+// 来自其它平台的密文必须解成**空串**，而不是原样返回密文 ——
 // 原样返回会让上层拿密文当 token 发给上游，换回一堆难以理解的 401。
-func TestDecryptSecretRejectsDPAPIOnOtherPlatform(t *testing.T) {
+func TestDecryptSecretRejectsForeignCiphertext(t *testing.T) {
 	if got := DecryptSecret("dpapi:AQAAANCMfakeciphertext"); got != "" {
 		t.Errorf("dpapi: 密文应解为空串，got %q", got)
+	}
+	if got := DecryptSecret("kc:ZmFrZWNpcGhlcnRleHQ="); got != "" {
+		t.Errorf("kc: 密文应解为空串，got %q", got)
 	}
 	if got := DecryptSecret("plain-token"); got != "plain-token" {
 		t.Errorf("明文应原样返回，got %q", got)
 	}
 	if got := EncryptSecret("plain-token"); got != "plain-token" {
-		t.Errorf("非 Windows 应明文直通（不做自造加密），got %q", got)
+		t.Errorf("Linux 应明文直通（不做自造加密），got %q", got)
 	}
 }
 

@@ -1329,23 +1329,31 @@ func (a *App) refreshIfSessionDead(rt *Runtime, au *auth.Auth, err error) bool {
 // 默认 24h，实际口径「到期日≤今天+阈值」），不可消耗部分由条目的 Usable 标记汇总得到
 // （渠道不区分专用池时为 0；渠道不下发到期时间时临期为 0，如 Qoder）。
 // 遇 401 自动刷新 token 并重试一次（见 refreshIfSessionDead）。
-func (a *App) creditTotals(rt *Runtime, au *auth.Auth) (usable, expiring, unusable int64, err error) {
+func (a *App) creditTotals(rt *Runtime, au *auth.Auth) (usable, expiring, unusable int64, expiringAt time.Time, err error) {
 	remain, items, err := rt.Upstream.UserResourceDetail(au)
 	if err != nil && a.refreshIfSessionDead(rt, au, err) {
 		remain, items, err = rt.Upstream.UserResourceDetail(au)
 	}
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, time.Time{}, err
 	}
 	_, unusable = provider.Summarize(items)
 	expiring = provider.ExpiringWithin(items, a.cfg.ExpiringThresholdDur)
+	// 最早到期日：临期优先策略的第一排序键（到期日最早者先烧）。
+	// expiring>0 却取不到到期日（渠道口径异常）时用窗口上界兜底，避免排序时
+	// 被零值挤到「最晚」位——它明明有临期额度，只是拿不到精确日期。
+	if t, ok := provider.EarliestExpiry(items, a.cfg.ExpiringThresholdDur); ok {
+		expiringAt = t
+	} else if expiring > 0 {
+		expiringAt = time.Now().Add(a.cfg.ExpiringThresholdDur)
+	}
 	// 差分记账：与上次快照对比产出 earn/spend/expire 流水（锦上添花，失败不干扰）
 	if a.ledger != nil {
 		a.ledger.DiffCredits(rt.Kind.String(), au.UID, remain, items)
 	}
 	// 运行统计：账号最近临期喂入（复用同一响应的 items，免二次上游调用）
 	a.applyExpiryFromItems(au.UID, items)
-	return remain, expiring, unusable, nil
+	return remain, expiring, unusable, expiringAt, nil
 }
 
 // StartCreditAutoRefresh 后台定期刷新指定渠道的账号积分。
@@ -1386,12 +1394,12 @@ func (a *App) StartCreditAutoRefresh(ctx context.Context, kinds []provider.Kind,
 							log.Printf("credit auto-refresh token save failed platform=%s uid=%s err=%v", k, st.UID, err)
 						}
 					}
-					usable, expiring, unusable, err := a.creditTotals(rt, au)
+					usable, expiring, unusable, expiringAt, err := a.creditTotals(rt, au)
 					if err != nil {
 						log.Printf("credit auto-refresh failed platform=%s uid=%s err=%v", k, st.UID, err)
 						continue
 					}
-					rt.Pool.SetCreditDetail(st.UID, usable, expiring, unusable)
+					rt.Pool.SetCreditDetailAt(st.UID, usable, expiring, unusable, expiringAt)
 					log.Printf("credit auto-refresh platform=%s uid=%s remain=%d expiring=%d unusable=%d", k, st.UID, usable, expiring, unusable)
 				}
 			}
@@ -1466,12 +1474,12 @@ func (a *App) RefreshCredits(uid string) (int64, error) {
 		return 0, fmt.Errorf("unknown account %s", uid)
 	}
 	log.Printf("credits refresh start platform=%s uid=%s", rt.Kind, uid)
-	usable, expiring, unusable, err := a.creditTotals(rt, au)
+	usable, expiring, unusable, expiringAt, err := a.creditTotals(rt, au)
 	if err != nil {
 		log.Printf("credits refresh failed platform=%s uid=%s err=%v", rt.Kind, uid, err)
 		return 0, err
 	}
-	rt.Pool.SetCreditDetail(uid, usable, expiring, unusable)
+	rt.Pool.SetCreditDetailAt(uid, usable, expiring, unusable, expiringAt)
 	log.Printf("credits refresh success platform=%s uid=%s remain=%d expiring=%d unusable=%d", rt.Kind, uid, usable, expiring, unusable)
 	return usable, nil
 }
@@ -1507,8 +1515,8 @@ func (a *App) RefreshAll() RefreshSummary {
 				ps.Accounts = append(ps.Accounts, AccountRefresh{UID: st.UID, OK: false, Msg: "no token"})
 				continue
 			}
-			if usable, expiring, unusable, err := a.creditTotals(rt, au); err == nil {
-				rt.Pool.SetCreditDetail(st.UID, usable, expiring, unusable)
+			if usable, expiring, unusable, expiringAt, err := a.creditTotals(rt, au); err == nil {
+				rt.Pool.SetCreditDetailAt(st.UID, usable, expiring, unusable, expiringAt)
 				ps.OK++
 				ps.Accounts = append(ps.Accounts, AccountRefresh{UID: st.UID, OK: true, Remain: usable})
 			} else {
@@ -1607,7 +1615,12 @@ func (a *App) ResourceDetail(uid string) (int64, []provider.ResourceItem, error)
 	// 临期为其中临期阈值内到期的部分，不可用由条目的 Usable 标记汇总）。
 	_, unusable := provider.Summarize(items)
 	expiring := provider.ExpiringWithin(items, a.expiringThreshold())
-	rt.Pool.SetCreditDetail(uid, remain, expiring, unusable)
+	expiringAt, hasExpiry := provider.EarliestExpiry(items, a.expiringThreshold())
+	if expiring > 0 && !hasExpiry {
+		// 与 creditTotals 同款兜底：有临期额度但拿不到到期日，用窗口上界占位。
+		expiringAt = time.Now().Add(a.expiringThreshold())
+	}
+	rt.Pool.SetCreditDetailAt(uid, remain, expiring, unusable, expiringAt)
 	return remain, items, nil
 }
 
@@ -1657,12 +1670,12 @@ func (a *App) SetCheckinTimes(times []string) error {
 }
 
 // SetExpiringDays 更新临期阈值（天）：保存配置并即时生效。
-// 仅支持 1/2/3 天（UI 下拉框限定；日期粒度到期判定低于一天无意义，故下限 1）。
+// 支持 1/2/3/4/7 天（UI 下拉框限定；日期粒度到期判定低于一天无意义，故下限 1）。
 // 生效机制：ExpiringThresholdDur 修改后，下一次余额刷新（手动/签到/自动循环）
-// 即按新阈值重算 pool 的 expiring 字段，无需额外刷新动作。
+// 即按新阈值重算 pool 的 expiring/expiringAt 字段，无需额外刷新动作。
 func (a *App) SetExpiringDays(days int) error {
-	if days != 1 && days != 2 && days != 3 {
-		return errors.New("临期阈值仅支持 1/2/3 天")
+	if days != 1 && days != 2 && days != 3 && days != 4 && days != 7 {
+		return errors.New("临期阈值仅支持 1/2/3/4/7 天")
 	}
 	a.mu.Lock()
 	a.cfg.Schedule.ExpiringThresholdHours = days * 24
@@ -1926,8 +1939,10 @@ type AccountView struct {
 	Nickname string `json:"nickname"`
 	// Credits 本工具可消耗的积分余额（pool 路由依据）。
 	Credits int64 `json:"credits"`
-	// ExpiringCredits 可消耗余额中 24h 内（到期日≤明天）到期的部分，仅面板展示。
+	// ExpiringCredits 可消耗余额中临期阈值内到期的部分，仅面板展示。
 	ExpiringCredits int64 `json:"expiring_credits,omitempty"`
+	// ExpiringAt 临期额度最早到期时刻（临期优先策略的第一排序键），面板展示用。
+	ExpiringAt string `json:"expiring_at,omitempty"`
 	// UnusableCredits 账号名下有、但本工具用不了的积分（如 TraeWork ep=1 专用池），
 	// 仅面板展示；0 表示该渠道不区分或没有此类额度。
 	UnusableCredits int64 `json:"unusable_credits"`
@@ -2101,6 +2116,7 @@ func (a *App) accountViews() []AccountView {
 			Nickname:        s.Nickname,
 			Credits:         s.Credits,
 			ExpiringCredits: s.ExpiringCredits,
+			ExpiringAt:      fmtExpiryDate(s.ExpiringAt),
 			UnusableCredits: s.UnusableCredits,
 			CreditsStale:    s.CreditsStale,
 			Cooling:         s.Cooling,
@@ -3029,6 +3045,14 @@ func fmtTime(t time.Time) string {
 		return ""
 	}
 	return t.Format("01-02 15:04")
+}
+
+// fmtExpiryDate 临期最早到期日（日期粒度，与积分明细的 expire_at 口径一致）。
+func fmtExpiryDate(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format("2006-01-02")
 }
 
 // fmtTimeMap 模型级冷却 map 的时间格式化（仅保留未过期条目；空 map 返回 nil 以便 omitempty）。

@@ -47,6 +47,7 @@ docs/*
 !docs/三接口兼容改造备忘.md
 !docs/用量积分流水记账备忘.md
 !docs/任务体系协议.md
+!docs/macOS移植备忘.md
 
 # 临时文件
 temp/

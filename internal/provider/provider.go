@@ -326,3 +326,25 @@ func ExpiringWithin(items []ResourceItem, horizon time.Duration) int64 {
 	}
 	return expiring
 }
+
+// EarliestExpiry 返回 horizon 内到期的**未消耗**（Remain>0）条目中最早的那个到期时刻。
+//
+// 与 ExpiringWithin 同源同口径（Usable=true、ExpireAt 非空、horizon 内），但统计的
+// 是「最早到期日」而非「额度小计」——临期消耗策略按到期日先后排序时用它。
+// 无匹配条目时 ok=false。余量为 0 的条目不参与：已烧完的积分不存在「优先消耗」。
+func EarliestExpiry(items []ResourceItem, horizon time.Duration) (t time.Time, ok bool) {
+	deadline := time.Now().In(expireLoc).Add(horizon)
+	for _, it := range items {
+		if !it.Usable || it.InfoOnly || it.ExpireAt == "" || it.Remain <= 0 {
+			continue
+		}
+		parsed, err := time.ParseInLocation("2006-01-02", it.ExpireAt, expireLoc)
+		if err != nil || !parsed.Before(deadline) {
+			continue
+		}
+		if !ok || parsed.Before(t) {
+			t, ok = parsed, true
+		}
+	}
+	return t, ok
+}

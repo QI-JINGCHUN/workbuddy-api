@@ -137,17 +137,38 @@ func TestSaveAtomicEncryptsToken(t *testing.T) {
 	if a.AccessToken != "at-secret-value" {
 		t.Errorf("SaveAtomic 污染了内存 token：%q", a.AccessToken)
 	}
-	if doc.Auth.AccessToken == "at-secret-value" {
-		t.Error("落盘的 accessToken 是明文")
-	}
+	// 落盘形态随平台不同，三类分别断言：
+	//   Windows → dpapi:<base64>（DPAPI，用户绑定）
+	//   macOS   → kc:<base64>（Keychain 主密钥 + AES-GCM）
+	//   Linux   → 明文（无系统级密钥管理，靠文件权限）
+	//
+	// ⚠️ 这里必须按 platformEncrypts() 分支：早期版本先用「== 明文即报错」
+	// 断言、再补一个 platformEncrypts() 分支，导致 Linux/macOS 上必然误报 ——
+	// 那两个平台本来就是明文直通。
 	if platformEncrypts() {
-		if !strings.HasPrefix(doc.Auth.AccessToken, dpapiPrefix) {
-			t.Errorf("落盘 token 缺少 %s 前缀：%q", dpapiPrefix, doc.Auth.AccessToken)
+		want := secretPrefix()
+		if want == "" {
+			t.Fatalf("EncryptSecret 声称会加密，但产出没有可识别的前缀")
 		}
-		if !strings.HasPrefix(doc.Auth.RefreshToken, dpapiPrefix) {
-			t.Errorf("落盘 refreshToken 缺少 %s 前缀", dpapiPrefix)
+		if !strings.HasPrefix(doc.Auth.AccessToken, want) {
+			t.Errorf("落盘 token 缺少 %s 前缀：%q", want, doc.Auth.AccessToken)
 		}
+		if !strings.HasPrefix(doc.Auth.RefreshToken, want) {
+			t.Errorf("落盘 refreshToken 缺少 %s 前缀", want)
+		}
+	} else if doc.Auth.AccessToken != "at-secret-value" {
+		t.Errorf("非加密平台的落盘值应保持明文，got %q", doc.Auth.AccessToken)
 	}
+}
+
+// secretPrefix 返回当前平台 EncryptSecret 产出的密文前缀（如 "dpapi:" / "kc:"）。
+// 明文直通平台返回空串。
+func secretPrefix() string {
+	enc := EncryptSecret("probe-value")
+	if i := strings.Index(enc, ":"); i > 0 {
+		return enc[:i+1]
+	}
+	return ""
 }
 
 // TestSaveThenLoadRoundTrip 完整闭环：存盘 → 读盘，明文一致。
@@ -215,9 +236,13 @@ func TestSaveAtomicTwiceDoesNotNestEncryption(t *testing.T) {
 	}
 	_ = json.Unmarshal(first, &a1)
 	_ = json.Unmarshal(second, &a2)
-	if strings.Count(a2.Auth.AccessToken, dpapiPrefix) != 1 {
-		t.Errorf("重复保存后前缀出现 %d 次（期望 1）：%q",
-			strings.Count(a2.Auth.AccessToken, dpapiPrefix), a2.Auth.AccessToken)
+	// 「不嵌套」的判据是「前缀只出现一次」，但前缀本身随平台不同
+	// （Windows dpapi: / macOS kc: / Linux 无前缀），故用 secretPrefix() 取。
+	if platformEncrypts() {
+		want := secretPrefix()
+		if n := strings.Count(a2.Auth.AccessToken, want); n != 1 {
+			t.Errorf("重复保存后前缀 %q 出现 %d 次（期望 1）：%q", want, n, a2.Auth.AccessToken)
+		}
 	}
 	if len(a2.Auth.AccessToken) > len(a1.Auth.AccessToken)+8 {
 		t.Errorf("重复保存后长度异常增长：%d → %d", len(a1.Auth.AccessToken), len(a2.Auth.AccessToken))

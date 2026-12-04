@@ -117,3 +117,42 @@ func contains(s, sub string) bool {
 	}
 	return false
 }
+
+// TestResolveAutoAutoPassthrough auto/auto 作为「渠道/模型」形态应原样透传，
+// 不被 Router 拦截改写（内层 server 用 isGlobalAuto 分流，不依赖 Router 解析）。
+// auto 前缀必须在 Channels 清单里注册（cmd/main.go 注入），否则会被当未知渠道拒绝。
+func TestResolveAutoAutoPassthrough(t *testing.T) {
+	rt := &Router{Channels: []string{"workbuddy", "traework", "auto"}}
+	got, err := rt.Resolve("auto/auto")
+	if err != nil {
+		t.Fatalf("auto/auto 应解析成功，实际报错: %v", err)
+	}
+	if got != "auto/auto" {
+		t.Errorf("auto/auto 解析结果 = %q，want \"auto/auto\"", got)
+	}
+}
+
+// TestResolveAutoPrefixUnregistered auto 未注册进渠道清单时，auto/auto 应报未知渠道。
+// 这是 cmd/main.go 必须注入 "auto" 的原因 —— 漏注入则全渠道自动挡整体不可用。
+func TestResolveAutoPrefixUnregistered(t *testing.T) {
+	rt := &Router{Channels: []string{"workbuddy", "traework"}}
+	_, err := rt.Resolve("auto/auto")
+	if err == nil {
+		t.Fatal("auto 未注册时 auto/auto 应报未知渠道，实际成功")
+	}
+	if !contains(err.Error(), "unknown channel") {
+		t.Errorf("报错应含 unknown channel，实际: %v", err)
+	}
+}
+
+// TestResolveWbapiautoPassthrough wbapiauto/auto（全渠道自动挡现行名）应原样透传。
+func TestResolveWbapiautoPassthrough(t *testing.T) {
+	rt := &Router{Channels: []string{"workbuddy", "traework", "wbapiauto"}}
+	got, err := rt.Resolve("wbapiauto/auto")
+	if err != nil {
+		t.Fatalf("wbapiauto/auto 应解析成功，实际报错: %v", err)
+	}
+	if got != "wbapiauto/auto" {
+		t.Errorf("wbapiauto/auto 解析结果 = %q，want \"wbapiauto/auto\"", got)
+	}
+}

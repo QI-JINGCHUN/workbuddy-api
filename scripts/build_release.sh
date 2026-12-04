@@ -32,23 +32,44 @@ TARGET="${1:-windows-amd64}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# ⚠️ darwin 必须 CGO_ENABLED=1。
+#
+# 托盘库 energye/systray 的 macOS 实现（systray_darwin.go）用 cgo 直接调
+# AppKit（NSStatusItem），文件里 `import "C"` 且无 build tag 兜底。一旦
+# CGO_ENABLED=0，该文件被整体排除，编译期就会报一串 `undefined: nativeLoop
+# / setOnClick / registerSystray …`。这与「macOS 不需要托盘」无关 —— 托盘包
+# 是编译期强依赖，即使运行时加 --no-tray 也绕不开。
+#
+# 附带结果：macOS 产物的 Mach-O 是链接过 AppKit 的动态二进制，不能像
+# Windows/Linux 那样纯静态；发布时需连同 ad-hoc 签名一起打包（见
+# build/macos/build-app.sh）。
 case "$TARGET" in
   windows-amd64)  GOOS=windows GOARCH=amd64 CGO_ENABLED=0 ;;
   windows-arm64)  GOOS=windows GOARCH=arm64 CGO_ENABLED=0 ;;
   linux-amd64)    GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 ;;
   linux-arm64)    GOOS=linux   GOARCH=arm64 CGO_ENABLED=0 ;;
-  darwin-amd64)   GOOS=darwin  GOARCH=amd64 CGO_ENABLED=0 ;;
-  darwin-arm64)   GOOS=darwin  GOARCH=arm64 CGO_ENABLED=0 ;;
+  darwin-amd64)   GOOS=darwin  GOARCH=amd64 CGO_ENABLED=1 ;;
+  darwin-arm64)   GOOS=darwin  GOARCH=arm64 CGO_ENABLED=1 ;;
   *) echo "未知目标: $TARGET" >&2; exit 2 ;;
 esac
 
-OUT="dist/workbuddy-api"
+# 产物名带平台与架构：dist/workbuddy-api-<goos>-<goarch>[.exe]
+#
+# 必须带平台名，理由有二：
+#   1. build/macos/build-app.sh 按 `dist/workbuddy-api-darwin-<arch>` 查找二进制，
+#      用固定名会让「先 build_release.sh 再 build-app.sh」这条最自然的顺序断在半路；
+#   2. 同一目录下交叉构建多个平台时，固定名会互相覆盖（最后一个赢），
+#      与 README 里 `workbuddy-api-windows-amd64.exe` 的命名也对不上。
+OUT="dist/workbuddy-api-${GOOS}-${GOARCH}"
 case "$GOOS" in windows) OUT="${OUT}.exe" ;; esac
 
 # Windows GUI 子系统：-H windowsgui 让它不弹控制台窗口。
 # 只对 Windows 生效；Linux/macOS 用 -s -w 即可。
+#
+# 末尾的 `|| true` 不能省：脚本开了 `set -e`，而不带 -H 的平台会让这个
+# `[ ... ] && ...` 列表整体返回 1，直接把构建中断在设置 ldflags 这一步。
 LDFLAGS="-s -w"
-[ "$GOOS" = "windows" ] && LDFLAGS="-s -w -H windowsgui"
+[ "$GOOS" = "windows" ] && LDFLAGS="-s -w -H windowsgui" || true
 
 echo "构建 $GOOS/$GOARCH → $OUT"
 echo "  ldflags: $LDFLAGS  (含 -trimpath，剥除本机绝对路径)"

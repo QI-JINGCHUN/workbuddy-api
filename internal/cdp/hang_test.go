@@ -75,11 +75,20 @@ func TestWriteDoesNotHangClose(t *testing.T) {
 		_, _ = ws.Call("Fill", map[string]any{"data": string(big)}, 3*time.Second)
 	}()
 
+	// 上限必须**大于** writeTimeout（15s，见 websocket.go DialWebSocket）。
+	//
+	// 原值 12s < 15s，逻辑上自相矛盾：即便写超时完全正常，也必然要等满 15s
+	// 才返回，12s 处必然先触发失败。Linux 上之所以「看起来能过」，是因为
+	// 默认 TCP 收发缓冲（rmem/wmem 各数 MB）足以一口吞下这 4MB，写根本不阻塞 ——
+	// 那种情况下这条用例验证的是「缓冲够大」，而不是它声称的「有超时保护」。
+	// macOS 的 socket 缓冲更小，4MB 写不完，于是稳定暴露这个时序矛盾。
+	//
+	// 这里要断言的是「不会永久挂死」，故等待窗口取 writeTimeout + 5s 余量。
 	select {
 	case <-done:
 		t.Log("✅ 写操作在对端不读时正常返回（有超时保护）")
-	case <-time.After(12 * time.Second):
-		t.Fatal("❌ 写操作挂死超过 12s：对端不读时无超时保护")
+	case <-time.After(20 * time.Second):
+		t.Fatal("❌ 写操作挂死超过 20s：对端不读时无超时保护")
 	}
 
 	// Close 也必须在有限时间内返回

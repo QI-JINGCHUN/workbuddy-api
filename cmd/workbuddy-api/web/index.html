@@ -349,7 +349,10 @@
         <div class="row">
           <label class="lbl wide">签到时间</label>
           <div id="timesBox" class="times"></div>
-          <button class="icon-btn" id="btnAddTime" title="增加一个签到时间">＋</button>
+          <select id="selTimeH" class="input time-sel" title="时"></select>
+          <span class="time-sep">:</span>
+          <select id="selTimeM" class="input time-sel" title="分（5 分钟一档）"></select>
+          <button class="icon-btn" id="btnAddTime" title="添加所选时间">＋</button>
         </div>
         <div class="hint">保活 22:00 自动 · 下次 <span id="nextCheckin">-</span></div>
         <div class="row" style="margin-top:8px">
@@ -358,8 +361,10 @@
             <option value="1">1 天</option>
             <option value="2">2 天</option>
             <option value="3">3 天</option>
+            <option value="4">4 天</option>
+            <option value="7">7 天</option>
           </select>
-          <span class="hint" style="margin-left:8px">该范围内到期的积分优先消耗</span>
+          <span class="hint" style="margin-left:8px">该范围内到期的积分优先消耗（按到期日最早优先）</span>
         </div>
         <div class="row" style="margin-top:8px">
           <label class="lbl wide" title="多账号时如何挑选下一个账号">挑号策略</label>
@@ -451,7 +456,9 @@
         · Anthropic Messages：<code>POST /v1/messages</code>（claude CLI，Base URL 不带 <code>/v1</code>）<br>
         Anthropic 客户端用 <code>x-api-key</code> 或 <code>Authorization: Bearer</code> 均可。</p>
       <p>4. 模型 ID 建议带渠道前缀：<code>workbuddy/&lt;model&gt;</code>、<code>workbuddyai/&lt;model&gt;</code>、<code>traework/&lt;model&gt;</code>、<code>qoder/&lt;model&gt;</code>；
-        也支持裸名（走「设置 → 模型路由」的 <code>默认渠道</code> / <code>映射表</code> 配置）。</p>
+        也支持裸名（走「设置 → 模型路由」的 <code>默认渠道</code> / <code>映射表</code> 配置）。<br>
+        <code>wbapiauto/auto</code> 为全渠道自动挡（旧名 <code>auto/auto</code> 仍兼容）：按挑号策略（临期/积分/负载）先选最健康渠道，
+        渠道内优先官方 auto 模型（无则取低费率档），并按请求内容自动匹配图像/工具能力。</p>
       <p>5. 账号显示名可点击卡片上的名字直接修改；顶栏齿轮进入统一设置（监听 / API-Key / 模型路由 / 渠道上游代理）。</p>
       <p>6. 渠道上游代理：给单个渠道的上游请求配置独立代理（http/https/socks5），留空即直连；
         OpenCodeZen 的区域限制模型需经代理访问时可在此配置。</p>

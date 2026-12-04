@@ -43,10 +43,13 @@ type Status struct {
 	Nickname string `json:"nickname,omitempty"`
 	// Credits 本工具可消耗的积分余额（pool 路由依据）。
 	Credits int64 `json:"credits"`
-	// ExpiringCredits 可消耗余额中 24h 内（实际口径：到期日≤明天）到期的部分。
-	// Pick() 先按临期优先消耗快过期的积分，再按总可用余额排序；仅面板展示。
+	// ExpiringCredits 可消耗余额中临期阈值内到期的部分。
+	// Pick() 临期优先策略先烧最早到期日的积分，再按额度/余额排序；仅面板展示。
 	// 0 表示无临期或渠道不区分（如 Qoder 不下发到期时间）。
 	ExpiringCredits int64 `json:"expiring_credits,omitempty"`
+	// ExpiringAt 临期额度中最早到期条目的到期时刻（零值 = 无临期或渠道未下发）。
+	// 临期优先策略的第一排序键；面板展示「最早到期日」用。
+	ExpiringAt time.Time `json:"expiring_at,omitempty"`
 	// UnusableCredits 账号名下有、但本工具用不了的积分（如 TraeWork 的 ep=1 专用池）。
 	// 仅用于面板展示，不参与路由；0 表示该渠道不区分或没有此类额度。
 	UnusableCredits int64 `json:"unusable_credits,omitempty"`
@@ -73,7 +76,11 @@ type entry struct {
 	a        *auth.Auth
 	credits  int64
 	expiring int64 // 临期（快到期）的可消耗积分，Pick() 第一排序键
-	unusable int64
+	// expiringAt 临期额度中**最早到期**条目的到期时刻（SetCreditDetailAt 写入）。
+	// 临期优先策略的第一排序键（升序：最先到期的先烧）；零值视为最晚——
+	// 兼容旧调用路径（SetCreditDetail）与不下发到期时间的渠道。
+	expiringAt time.Time
+	unusable   int64
 	// creditsStale 余额口径不可信（旧版 state 或从未成功刷新过）。
 	// 仅影响面板展示，不参与 Pick() 路由。
 	creditsStale bool
@@ -295,28 +302,18 @@ func (p *Pool) pickCreditsLocked(cands []*entry) *auth.Auth {
 	return best.a
 }
 
-// pickExpireLocked 临期优先：临期额度多者先烧（expiring 降序 → credits 降序 → UID）。
+// pickExpireLocked 临期优先：**到期日最早者先烧**（expiringAt 升序 → expiring 降序
+// → credits 降序 → UID）。
 //
-// 临期>0 的账号恒排在临期=0 之前，即使后者总余额更高——目的是优先烧掉快过期的
-// 积分。expiring 仅统计可消耗额度，且 expiring ≤ credits，不会虚高。
-//
-// 这套比较键是历史默认行为，保留为默认策略以免升级即改变选号结果。
+// 2026-11-20 起第一键从「临期额度多者优先」改为「最早到期日优先」：额度多少
+// 只决定能烧多久，到期日早晚才决定先烧谁的——两个账号临期额度分别是 66（11-24
+// 到期）和 48（11-25 到期）时，应先烧 11-24 的那份，哪怕它额度更小。
+// expiringAt 零值（渠道不下发到期时间 / 旧调用路径）视为最晚，排在有真实
+// 到期日的账号之后；同为零值时回落到旧的额度比较，行为与历史一致。
 func (p *Pool) pickExpireLocked(cands []*entry) *auth.Auth {
 	best := cands[0]
 	for _, e := range cands[1:] {
-		if e.expiring != best.expiring {
-			if e.expiring > best.expiring {
-				best = e
-			}
-			continue
-		}
-		if e.credits != best.credits {
-			if e.credits > best.credits {
-				best = e
-			}
-			continue
-		}
-		if e.a.UID < best.a.UID {
+		if entryBetter(e, best) {
 			best = e
 		}
 	}
@@ -344,7 +341,14 @@ func (p *Pool) pickRoundRobinLocked(cands []*entry) *auth.Auth {
 }
 
 // entryBetter e 是否应排在 b 之前（临期优先策略的比较键，供诊断/测试复用）。
+// 排序键：expiringAt 升序（零值最晚）→ expiring 降序 → credits 降序 → UID。
 func entryBetter(e, b *entry) bool {
+	if ea, eb := e.expiringAt.IsZero(), b.expiringAt.IsZero(); ea != eb {
+		return eb // 一方有真实到期日：有者在前（零值视为最晚）
+	}
+	if !e.expiringAt.IsZero() && !e.expiringAt.Equal(b.expiringAt) {
+		return e.expiringAt.Before(b.expiringAt)
+	}
 	if e.expiring != b.expiring {
 		return e.expiring > b.expiring
 	}
@@ -379,12 +383,22 @@ func (p *Pool) GetStrategy() Strategy {
 // unusable 为账号名下有但本工具用不了的额度（如 TraeWork 的 ep=1 专用池），仅面板展示。
 // usable+expiring 是 Pick() 的排序依据。写入即视为余额口径可信，清除 creditsStale。
 func (p *Pool) SetCreditDetail(uid string, usable, expiring, unusable int64) {
+	p.SetCreditDetailAt(uid, usable, expiring, unusable, time.Time{})
+}
+
+// SetCreditDetailAt 同 SetCreditDetail，另记录 expiringAt —— expiring 额度中
+// **最早到期**条目的到期时刻（provider.EarliestExpiry 的结果）。
+// 临期优先策略的排序键已从「额度多者优先」升级为「到期日最早者优先」：
+// 额度多少只说明烧多久，到期日早晚才决定先烧谁的。expiringAt 为零值表示
+// 渠道未下发到期时间或调用方未提供（旧调用路径），排序时视为最晚。
+func (p *Pool) SetCreditDetailAt(uid string, usable, expiring, unusable int64, expiringAt time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
 		e.credits = usable
 		e.expiring = expiring
 		e.unusable = unusable
+		e.expiringAt = expiringAt
 		e.creditsStale = false
 	}
 	p.saveLocked()
@@ -573,6 +587,19 @@ func (p *Pool) AuthByUID(uid string) *auth.Auth {
 	return nil
 }
 
+// Metrics 返回账号的挑号排序指标（expiring/credits/expiringAt），与 Pick 内部
+// 比较键同源。供跨渠道挑选（server 的 wbapiauto/auto）在**池外**复现策略语义：
+// 不含副作用（不动 roundrobin 游标、不落盘），uid 不存在时返回 (0,0,零值,false)。
+func (p *Pool) Metrics(uid string) (expiring, credits int64, expiringAt time.Time, ok bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return 0, 0, time.Time{}, false
+	}
+	return e.expiring, e.credits, e.expiringAt, true
+}
+
 // List 返回所有账号状态（按 UID 排序，稳定输出）。
 func (p *Pool) List() []Status {
 	p.mu.RLock()
@@ -619,6 +646,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Nickname:        e.a.Nickname,
 		Credits:         e.credits,
 		ExpiringCredits: e.expiring,
+		ExpiringAt:      e.expiringAt,
 		UnusableCredits: e.unusable,
 		CreditsStale:    e.creditsStale,
 		Cooling:         !e.until.IsZero() && now.Before(e.until),

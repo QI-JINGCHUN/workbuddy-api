@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -146,16 +147,21 @@ func TestEntrypointRefusesRemoteListenWithoutPassword(t *testing.T) {
 				"WILDWORK_AUTH_DIR="+dir+"/auths",
 				"WILDWORK_STATE_FILE="+dir+"/state.json",
 			)
-			_ = cmd.Run()
+			out, _ := cmd.CombinedOutput()
 
-			// 取真实退出码：护栏分支是 exit 1；放行分支则因容器内二进制不存在
-			// 而以 127 结束（exec 失败），二者可区分。
-			code := 0
-			if cmd.ProcessState != nil {
-				code = cmd.ProcessState.ExitCode()
-			}
-			if rejected := code == 1; rejected != tc.wantReject {
-				t.Errorf("退出码=%d（拒绝启动=%v），期望拒绝启动=%v", code, rejected, tc.wantReject)
+			// 判据用**输出**里的拒绝标记，而不是退出码或「是否生成了配置」。
+			//
+			// 退出码不可用：原实现按「退出码 == 1 即护栏拒绝」判断，隐含了
+			// Linux 的 shell 语义 —— 放行分支最后 exec 一个容器内才有的
+			// /app/workbuddy-api，本机跑时 exec 失败；dash 返回 127，
+			// 而 macOS 的 bash 返回 1，与护栏的 exit 1 撞车。
+			//
+			// 「是否生成 config.json」也不可用：护栏是在写完配置之后才检查
+			// 监听地址与密码的（先落盘、再拦），两个分支都有这句。
+			rejected := strings.Contains(string(out), "无法启动")
+			if rejected != tc.wantReject {
+				t.Errorf("拒绝启动=%v，期望=%v；输出：%s",
+					rejected, tc.wantReject, strings.TrimSpace(string(out)))
 			}
 		})
 	}

@@ -1,10 +1,14 @@
-//go:build !windows
+//go:build !windows && !darwin
 
-// protocol_other.go 非 Windows 平台的退化实现。
+// protocol_other.go 既非 Windows 也非 macOS 的退化实现（Linux / 容器）。
 //
-// 协议回调接管依赖 HKCU\Software\Classes 的 URL Protocol 注册（Windows 专有机制），
-// 且两个官方客户端本身只有 Windows 版，故其余平台一律按「不支持」处理——
-// 调用方拿到 ErrProtocolUnsupported 后应引导用户改用「从本机客户端导入」。
+// 协议回调接管依赖平台原生的 URL scheme 注册（Windows 是注册表 + 命令行唤起，
+// macOS 是 LaunchServices + Apple Event），Linux 上没有统一机制，故按
+// 「不支持」处理 —— 调用方拿到 ErrProtocolUnsupported 后应引导用户改用其他
+// 登录方式或本机导入。
+//
+// ⚠️ 本文件必须排除 darwin：macOS 有真实实现（protocol_darwin.go），
+// 若这里仍用 `!windows`，两者会同时编译并因重复声明而失败。
 package raccoon
 
 // HijackProtocol 非 Windows 恒失败。

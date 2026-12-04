@@ -293,6 +293,10 @@ body {
 .icon-btn { border: 1px dashed var(--border); background: transparent; color: var(--muted); width: 30px; height: 30px; border-radius: 8px; cursor: pointer; font-size: 16px; }
 .icon-btn:hover { color: var(--primary); border-color: var(--primary); }
 
+/* 签到时间选择器（时:分，5 分钟一档） */
+.time-sel { width: 62px; padding: 5px 4px; text-align: center; }
+.time-sep { color: var(--muted); font-weight: 600; user-select: none; }
+
 /* 费率表 */
 .fees { font-size: 13px; }
 .fees table { width: 100%; border-collapse: collapse; }

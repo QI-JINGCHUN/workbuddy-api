@@ -30,6 +30,14 @@ var (
 
 // Actions 托盘动作回调（由 daemon 注入）。
 type Actions struct {
+	// Ready 托盘就绪后执行一次（在 AppKit/Win32 的消息循环线程上）。
+	//
+	// macOS 专用：用于安装 kAEGetURL 的 Apple Event 处理器 —— 自定义协议
+	// 深链（office-raccoon://）只能投递给已存在的 NSApplication，所以必须
+	// 等 NSApplication 建好、run loop 起来之后才能注册。其他平台传 nil。
+	//
+	// ⚠️ 该回调运行在消息循环线程，**不得阻塞**。
+	Ready func()
 	// OpenUI 打开主界面（系统浏览器）。
 	OpenUI func()
 	// OpenLog 打开日志文件。
@@ -191,6 +199,12 @@ func Run(icon []byte, tooltip string, act Actions) {
 	systray.Run(func() {
 		systray.SetIcon(icon)
 		systray.SetTooltip(tooltip)
+
+		// 就绪钩子：macOS 在此安装 URL 事件处理器（见 Actions.Ready 注释）。
+		// 放在图标/菜单建好之后调用，确保即使钩子里出错也不影响托盘本身可见。
+		if act.Ready != nil {
+			act.Ready()
+		}
 
 		mOpen := systray.AddMenuItem("打开主界面", "在系统浏览器中打开管理界面")
 		mOpen.SetIcon(iconOpen)

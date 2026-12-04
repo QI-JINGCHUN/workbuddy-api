@@ -7,7 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 )
 
 // WorkArea macOS：主屏可见区域（不含菜单栏/Dock）近似取全屏，供面板定位参考。
@@ -144,10 +147,54 @@ func OpenWithTextEditor(path string) error {
 	return exec.Command("open", "-a", "TextEdit", path).Start()
 }
 
-// AcquireSingleInstance macOS：当前为无操作（恒返回 true）。
+// ---------------------------------------------------------------------------
+// 进程级单实例锁
+// ---------------------------------------------------------------------------
+
+var (
+	singleInstanceMu   sync.Mutex
+	singleInstanceFile *os.File
+)
+
+// AcquireSingleInstance 申请进程级单实例锁；返回 false 表示已有实例在运行。
 //
-// 单实例保护仅在 Windows 实现了真实版本 —— 那里的 CreateMutex 句柄
-// 由系统在进程退出时自动释放，不存在崩溃后遗留陈旧锁的问题。
-// macOS/Linux 若用锁文件方案则需要额外的陈旧锁检测，且本项目在
-// 这两个平台的重复启动会因端口被占而立刻失败，危害有限，故暂不启用。
-func AcquireSingleInstance(name string) bool { return true }
+// 实现用 flock(2) + 一个缓存目录下的锁文件，而不是「锁文件存在即视为运行中」：
+//
+//   - flock 由内核随文件描述符释放，进程崩溃、被 SIGKILL、拔电都不会留下
+//     陈旧锁。这正是 Windows 侧选 CreateMutex 而非锁文件的同一个理由 ——
+//     macOS 的 flock 提供了等价语义（Windows 的 CreateMutex 句柄同样由系统回收）。
+//   - 锁文件本身留在磁盘上无害，判断依据是「能否拿到排他锁」，不是「文件在不在」。
+//     所以这里绝不删除锁文件：删除会与另一个进程的 open 产生竞态
+//     （A 删掉文件、B 创建的新 inode 与 A 持有的旧 inode 互不影响，锁就形同虚设）。
+//
+// 锁文件位置用 os.UserCacheDir()（~/Library/Caches），与数据目录解耦：
+// 便携版二进制、.app 版、以及用不同 --data 目录启动的多个副本，
+// 只要 name 相同就仍然互斥 —— 它们抢的是同一个监听端口，本就该互斥。
+func AcquireSingleInstance(name string) bool {
+	singleInstanceMu.Lock()
+	defer singleInstanceMu.Unlock()
+	if singleInstanceFile != nil {
+		return true // 本进程已持有
+	}
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return true // 取不到缓存目录：不阻塞启动，宁可重复启动也不让程序起不来
+	}
+	dir = filepath.Join(dir, "WorkBuddyAPI")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return true
+	}
+	f, err := os.OpenFile(filepath.Join(dir, name+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return true
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return false // EWOULDBLOCK = 另一个实例正持锁
+	}
+	// 写入 PID 只为排障时能一眼看出「谁占着」。写失败不影响锁本身。
+	_ = f.Truncate(0)
+	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
+	singleInstanceFile = f
+	return true
+}

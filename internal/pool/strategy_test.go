@@ -225,3 +225,27 @@ func TestEntryBetterKeepsBaseline(t *testing.T) {
 		}
 	}
 }
+
+// TestEntryBetterExpiryDateFirst 锁定 2026-11-20 的语义升级：临期优先策略的
+// 第一键是「最早到期日」升序，而非临期额度降序。到期日早但额度小的账号先烧。
+func TestEntryBetterExpiryDateFirst(t *testing.T) {
+	nov24 := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	nov25 := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	mk := func(uid string, c, x int64, at time.Time) *entry {
+		return &entry{a: &auth.Auth{UID: uid}, credits: c, expiring: x, expiringAt: at}
+	}
+	// 11-24 的 66 分先于 11-25 的 9999 分。
+	early := mk("trae", 3266, 66, nov24)
+	late := mk("wb", 7890, 9999, nov25)
+	if !entryBetter(early, late) {
+		t.Error("到期日更早者应排前（即使临期额度更小）")
+	}
+	if entryBetter(late, early) {
+		t.Error("反向应失败")
+	}
+	// 零值到期日视为最晚：有日期者在前。
+	undated := mk("wb", 7890, 9999, time.Time{})
+	if !entryBetter(early, undated) {
+		t.Error("有真实到期日者应排在零值之前")
+	}
+}

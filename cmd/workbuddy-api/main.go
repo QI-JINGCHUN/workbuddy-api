@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -63,6 +64,24 @@ var webFS embed.FS
 
 //go:embed build/trayicon.ico
 var trayIconICO []byte
+
+//go:embed build/trayicon_darwin.png
+var trayIconPNG []byte
+
+// trayIcon 返回当前平台的托盘图标字节。
+//
+// 为什么 macOS 不能共用 ICO：托盘库在 darwin 上走
+// `[[NSImage alloc] initWithData:]`，ICO 虽被 ImageIO 当作容器读取，但一个
+// 多尺寸 ICO 里挑哪一档由系统决定，实测菜单栏容易取到 16px 那档再被放大，
+// 高分屏上发虚；换 PNG 后由 NSImage 直接按 16pt/2x 渲染，清晰度可控。
+// Windows 侧必须继续用 ICO —— 它的 LoadImage(IMAGE_ICON) 只认 .ico/.bmp
+// 容器，喂 PNG 会失败（详见 internal/systray 菜单图标的同款说明）。
+func trayIcon() []byte {
+	if runtime.GOOS == "darwin" {
+		return trayIconPNG
+	}
+	return trayIconICO
+}
 
 func main() {
 	// 工作目录：便携/CLI 形态固定为 exe 所在目录，保证相对路径配置（./auths ./data）稳定。
@@ -551,6 +570,12 @@ func main() {
 	for k := range runtimes {
 		channels = append(channels, k.String())
 	}
+	// wbapiauto/auto（全渠道自动挡）不是真实渠道，但 Router 按「渠道/模型」拆分后
+	// 会拿前缀校验渠道清单，故需注册以免被当作未知渠道拒绝。
+	// 内层 server 用 isGlobalAuto 分流，不经过 Router。
+	// "wbapiauto" 是现行渠道名；"auto" 是改名前的旧名，保留注册使旧客户端
+	// 配置（auto/auto）在升级后不报未知渠道（isGlobalAuto 仍兼容它）。
+	channels = append(channels, "wbapiauto", "auto")
 	compat := gateway.New(gateway.Config{
 		Inner:  inner,
 		APIKey: cfg.APIKey,
@@ -724,7 +749,13 @@ func main() {
 				os.Exit(1)
 			}
 		}()
-		systray.Run(trayIconICO, "workbuddy-api — 渠道聚合代理", systray.Actions{
+		systray.Run(trayIcon(), "workbuddy-api — 渠道聚合代理", systray.Actions{
+			// macOS 的自定义协议深链（office-raccoon://）由 LaunchServices 以
+			// Apple Event 投递给**已运行**的 app，必须在 NSApplication 起来后
+			// 才能装处理器。Windows 走的是独立进程 + 命令行参数，这里是空操作。
+			Ready: func() {
+				raccoon.InstallURLEventHandler(filepath.Dir(cfg.StateFile))
+			},
 			OpenUI: func() {
 				// 本机打开面板：通配监听时浏览器访问不了 0.0.0.0，用局域网 IP 兑底
 				_ = platform.OpenURL(fmt.Sprintf("http://%s:%d/", openHost(cfg), cfg.Listen.Port))

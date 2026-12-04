@@ -163,7 +163,37 @@ data/            # 状态、流水、日志
 > ⚠️ Windows SmartScreen 提示「未知发布者」是未做代码签名的正常现象，
 > 自行判断是否信任。程序为单文件绿色版，删除该目录即可完全卸载。
 
-### 3.2 Docker
+### 3.2 macOS
+
+两种用法：下载 Release 里的 `.dmg`，或本地构建（**注意 darwin 必须 `CGO_ENABLED=1`**，
+托盘库用 cgo 调 AppKit，关掉 CGO 直接编译失败）。
+
+```bash
+xcode-select --install                        # cgo 需要 Command Line Tools
+bash scripts/build_release.sh darwin-arm64    # 或 darwin-amd64
+bash build/macos/build-app.sh                 # 产出 dist/WorkBuddyAPI.app + .dmg
+
+# 长期用法：装进 /Applications，并从那里运行
+cp -R dist/WorkBuddyAPI.app /Applications/
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -R -f /Applications/WorkBuddyAPI.app
+open -a /Applications/WorkBuddyAPI.app
+```
+
+- 托盘常驻，**不占 Dock**（`LSUIElement`）；菜单栏单击打开面板
+- 数据目录自动落在 `~/Library/Application Support/WildWork/`
+  （`.app` 内是只读的，程序会自己切过去），**升级会沿用，无需重新登录**
+- 账号凭据用 **Keychain 主密钥 + AES-GCM** 加密（对应 Windows 的 DPAPI），
+  落盘形态为 `kc:<base64>`；换机后需重新登录
+- 小浣熊的「浏览器授权」在 macOS 上走 LaunchServices + Apple Event，
+  **需要 `.app` 形态且托盘在运行**（`--no-tray` 收不到深链）
+- ⚠️ **别同时留多份 `WorkBuddyAPI.app`**：LaunchServices 按 bundle ID 记 scheme，
+  副本多了深链会被投递给错误的那份，表现为「点了授权没反应」且无任何报错。
+  升级时请用新版**替换** `/Applications` 里的那份，并注销废纸篓里的旧注册
+  （`lsregister -u <路径>`）
+
+细节、能力对照与实测记录见 [`docs/macOS移植备忘.md`](docs/macOS移植备忘.md)。
+
+### 3.3 Docker
 
 ```bash
 cd docker
@@ -179,10 +209,15 @@ docker compose up -d
 
 详见 [`docker/README.md`](docker/README.md)。
 
-### 3.3 接入 AI 客户端
+### 3.4 接入 AI 客户端
 
 客户端填三个参数：**Base URL** `http://<你的地址>:7863/v1`、
 **API Key**（启动日志里那个）、**模型名**（`GET /v1/models` 可查）。
+
+模型名除 `渠道/模型`（如 `workbuddy/glm-5.3`）外，还可用 **`wbapiauto/auto`（全渠道自动挡）**：
+按挑号策略（临期/积分/负载）先选出最健康的渠道，渠道内优先用官方 `auto` 调度模型
+（无则降级到最低费率档），并按请求内容自动匹配图像/工具能力。
+适合「不想关心背后有几个渠道、只想稳定对话」的场景。
 
 Claude Code / Cursor 等支持自定义 OpenAI 端点的工具直接填即可；
 支持 Anthropic 协议的客户端用 `/v1/messages`，注意 Base URL 不要带 `/v1`
@@ -215,7 +250,7 @@ Claude Code / Cursor 等支持自定义 OpenAI 端点的工具直接填即可；
 | **模型** | 模型目录与费率、复制模型名、导出配置 |
 | **用量** | token 与积分双流水、折线图、模型用量榜 |
 | **统计** | 里程碑、平台概览、临期预警、请求日志、运行日志 |
-| **设置** | 监听地址、API Key、管理密码、签到时间、挑号策略、兼容层映射、单渠道代理、成长任务开关 |
+| **设置** | 监听地址、API Key、管理密码、签到时间（24 小时任意时刻，5 分钟粒度）、挑号策略、兼容层映射、单渠道代理、成长任务开关 |
 
 **面板鉴权**：监听 `127.0.0.1` 时免登录；监听非环回地址时强制要求管理密码。
 

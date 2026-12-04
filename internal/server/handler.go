@@ -503,7 +503,36 @@ func (h *Handler) modelList() []map[string]any {
 			out = append(out, h.buildModelEntry(k, mi))
 		}
 	}
+	// 全渠道自动挡：仅在至少两个渠道有账号时出现（单渠道时与直选等价，无需多一项）。
+	// owned_by 用 "auto" 与各渠道区分；不带倍率后缀（费率取决于实际路由结果）。
+	if n := h.configuredChannelCount(); n >= 2 {
+		out = append([]map[string]any{{
+			"id":          GlobalAutoModel,
+			"object":      "model",
+			"created":     1753600000,
+			"owned_by":    autoChannel,
+			"upstream_id": GlobalAutoModel,
+			// 能力声明：wbapiauto/auto 按请求内容动态路由到具备对应能力的模型，
+			// 故对外声明全能力（图像输入 + 工具调用）。
+			"architecture": map[string]any{
+				"input_modalities": []string{"text", "image"},
+				"modality":         "text->text",
+			},
+		}}, out...)
+	}
 	return out
+}
+
+// configuredChannelCount 返回当前已接入账号的渠道数（wbapiauto/auto 是否出现的判定依据）。
+func (h *Handler) configuredChannelCount() int {
+	n := 0
+	for _, k := range h.runtimeKinds() {
+		rt := h.cfg.Runtimes[k]
+		if rt.Pool != nil && len(rt.Pool.List()) > 0 {
+			n++
+		}
+	}
+	return n
 }
 
 // buildModelEntry 构造单条 /v1/models 条目。
@@ -635,12 +664,37 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body: "+err.Error())
 		return
 	}
-	rt, model, err := h.runtimeForModel(peek.Model)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_model", err.Error())
-		return
-	}
+	var rt *Runtime
+	var model string
 	clientModel := peek.Model // 客户端请求的原始模型名（含 channel/ 前缀），回填进响应
+	autoSeed := (*autoCandidate)(nil)
+	if isGlobalAuto(peek.Model) {
+		// 全渠道自动挡：跨渠道挑「最优账号 + 渠道内官方 auto/低费率模型」，
+		// 之后走与直选完全一致的发送/冷却/记账路径。
+		//
+		// 必须放在 runtimeForModel 之前分流：wbapiauto/auto 的渠道段 "wbapiauto" 不是
+		// 真实渠道，runtimeForModel 会以「provider 未配置」拒绝它。
+		//
+		// 种子账号（autoSeed）优先作为首试账号：挑号策略（临期/积分/负载）
+		// 已在 pickGlobalAuto 内对它生效过一次；直接让常规 sticky 逻辑再挑，
+		// 可能与刚才的跨渠道决策不一致，白白浪费一次「最健康账号」的机会。
+		autoSeed = h.pickGlobalAuto(body)
+		if autoSeed == nil {
+			writeOpenAIError(w, http.StatusServiceUnavailable, "no_healthy_account",
+				"全渠道自动挡：当前无可用渠道（账号冷却/无合规模型）")
+			return
+		}
+		rt = autoSeed.rt
+		model = autoSeed.model
+		log.Printf("wbapiauto/auto 路由 channel=%s model=%s uid=%s official=%v",
+			rt.Kind, model, autoSeed.acct.UID, autoSeed.officialAuto)
+	} else {
+		rt, model, err = h.runtimeForModel(peek.Model)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_model", err.Error())
+			return
+		}
+	}
 	body, err = rewriteModel(body, model)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -686,12 +740,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// rotateLoop 标签：WAF IP 级 fail-fast 需要跳出的是**轮转循环**（裸 break 只跳出 switch）。
 rotateLoop:
 	for i := 0; i < h.cfg.MaxRotate; i++ {
-		// 优先级：会话粘性 > 请求计数粘性。
-		// 会话粘性更细（同对话恒定同号，上游 prompt 缓存命中）；拿不到时
-		// 回落计数粘性 / 普通轮换，行为与引入前一致。
-		acct := h.sessionPick(rt, model, sessKey)
-		if acct == nil {
-			acct = h.pickWithSticky(rt, model)
+		var acct *auth.Auth
+		if autoSeed != nil {
+			// 全渠道自动挡首试：直接用跨渠道挑选锁定的账号，跳过一次常规挑号。
+			// 后续轮换（autoSeed 已置 nil）回归标准粘性/挑号逻辑。
+			acct = autoSeed.acct
+			autoSeed = nil
+		} else {
+			// 优先级：会话粘性 > 请求计数粘性。
+			// 会话粘性更细（同对话恒定同号，上游 prompt 缓存命中）；拿不到时
+			// 回落计数粘性 / 普通轮换，行为与引入前一致。
+			acct = h.sessionPick(rt, model, sessKey)
+			if acct == nil {
+				acct = h.pickWithSticky(rt, model)
+			}
 		}
 		if acct == nil {
 			break

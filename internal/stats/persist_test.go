@@ -14,11 +14,19 @@ import (
 // 保留 token_days/req_days 历史；flush 一次后即转为新格式。
 func TestLoadLegacyStatsJSON(t *testing.T) {
 	dir := t.TempDir()
-	legacy := `{
-  "token_days": {"2026-09-20": 12345},
-  "req_days": {"2026-09-20": 7},
-  "accts": {"370999939580348": "2026-09-21T22:06:12+08:00"}
-}`
+	// ★ 历史日期必须相对「今天」生成，不能写成字面常量。
+	//
+	// 原实现把 token_days 写死 "2026-09-20"，而 Snapshot 传的是真实 time.Now()：
+	// 该日期距「今天」超过 30 天即被 Days30 窗口裁掉，days30 恒为 0，
+	// 于是从 2026-10-20 起这条测试必然失败、且永远不会自愈（时间越久差得越多）。
+	// 取 3 天前：稳稳落在 30 日窗口内，又不会与「今日」同日而被算进 Today。
+	recentDay := time.Now().AddDate(0, 0, -3).Format("2006-01-02")
+	legacyAcctDay := time.Now().AddDate(0, 0, -2).Format("2006-01-02")
+	legacy := fmt.Sprintf(`{
+  "token_days": {%q: 12345},
+  "req_days": {%q: 7},
+  "accts": {"370999939580348": %q}
+}`, recentDay, recentDay, legacyAcctDay+"T22:06:12+08:00")
 	if err := os.WriteFile(filepath.Join(dir, "stats.json"), []byte(legacy), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +47,7 @@ func TestLoadLegacyStatsJSON(t *testing.T) {
 	s.flushLocked()
 	s.mu.Unlock()
 	raw, _ := os.ReadFile(filepath.Join(dir, "stats.json"))
-	if bytes.Contains(raw, []byte(`"2026-09-21T22:06:12`)) {
+	if bytes.Contains(raw, []byte(legacyAcctDay)) {
 		t.Fatalf("落盘后不应残留旧字符串格式: %s", raw)
 	}
 }
@@ -50,11 +58,13 @@ func TestLoadBOMTolerance(t *testing.T) {
 	dir := t.TempDir()
 	today := time.Now().Format("2006-01-02")
 	now := time.Now().Format(time.RFC3339)
+	// 同 TestLoadLegacyStatsJSON：历史日期取相对「今天」，避免超出 Days30 窗口。
+	recentDay := time.Now().AddDate(0, 0, -3).Format("2006-01-02")
 	body := fmt.Sprintf(`{
-  "token_days": {"2026-09-20": 100},
+  "token_days": {%q: 100},
   "req_days": {},
   "accts": {"a1": {"day": %q, "burn_since": %q, "credit_out": 42}}
-}`, today, now)
+}`, recentDay, today, now)
 	raw := append([]byte("\xef\xbb\xbf"), []byte(body)...)
 	if err := os.WriteFile(filepath.Join(dir, "stats.json"), raw, 0o644); err != nil {
 		t.Fatal(err)

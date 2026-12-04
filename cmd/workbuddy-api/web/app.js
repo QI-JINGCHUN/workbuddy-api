@@ -1488,10 +1488,27 @@ function delTime(t) {
   saveTimes(times);
 }
 
-function addTime() {
-  const times = (state.checkin_times || []).slice();
+// initTimePickers 填充时/分下拉：时 00-23，分 5 分钟一档（00/05/…/55），
+// 默认选中当前时刻（向后取整到最近的 5 分钟档）。
+function initTimePickers() {
+  const h = $("selTimeH"), m = $("selTimeM");
+  if (!h || !m || h.options.length) return;
+  for (let i = 0; i < 24; i++) {
+    h.add(new Option(String(i).padStart(2, "0"), String(i)));
+  }
+  for (let i = 0; i < 60; i += 5) {
+    m.add(new Option(String(i).padStart(2, "0"), String(i)));
+  }
   const now = new Date();
-  const next = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  h.value = String(now.getHours());
+  m.value = String(Math.floor(now.getMinutes() / 5) * 5);
+}
+
+function addTime() {
+  const h = $("selTimeH"), m = $("selTimeM");
+  if (!h || !m) return;
+  const next = `${h.value.padStart(2, "0")}:${m.value.padStart(2, "0")}`;
+  const times = (state.checkin_times || []).slice();
   if (!times.includes(next)) times.push(next);
   saveTimes(times.sort());
 }
@@ -1896,6 +1913,7 @@ function bind() {
   $("btnRefreshAll").onclick = refreshAll;
   $("btnTasksAll").onclick = () => runTasks("");
   $("btnAddTime").onclick = addTime;
+  initTimePickers(); // 纯 DOM 初始化，不依赖 state，可安全在 bind() 内执行
   $("btnCopyUrl").onclick = copyUrl;
   $("btnCancelLogin").onclick = cancelLogin;
   $("btnRefreshFees").onclick = refreshFees;

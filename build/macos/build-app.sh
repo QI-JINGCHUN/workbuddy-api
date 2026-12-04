@@ -91,10 +91,37 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>CFBundleShortVersionString</key><string>$VERSION</string>
 	<key>CFBundleVersion</key><string>$VERSION</string>
+	<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 	<key>LSMinimumSystemVersion</key><string>11.0</string>
 	<!-- 托盘常驻程序：不在 Dock 显示图标 -->
 	<key>LSUIElement</key><true/>
 	<key>NSHighResolutionCapable</key><true/>
+
+	<!-- 自定义协议声明：小浣熊渠道的浏览器授权会跳
+	     office-raccoon://auth/callback?code=… ，macOS 靠这里的声明把该
+	     scheme 与 bundle 绑定，再由 LaunchServices 以 Apple Event 投递给
+	     已运行的 app（见 internal/raccoon/protocol_darwin.m）。
+
+	     ⚠️ 缺了这一段，protocol_darwin.go 的 LSSetDefaultHandlerForURLScheme
+	     会成功但永远收不到回调——系统根本不知道这个 app 认领了该 scheme。 -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key><string>$BUNDLE_ID.office-raccoon</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>office-raccoon</string>
+			</array>
+		</dict>
+	</array>
+
+	<!-- osascript 弹窗/通知（internal/platform/platform_darwin.go 的 InfoBox /
+	     Notify 走 display dialog / display notification）。系统据此向用户解释
+	     为什么本程序要控制「系统事件」。 -->
+	<key>NSAppleEventsUsageDescription</key>
+	<string>用于在启动失败、重复启动或退出确认时弹出提示框。</string>
+	<key>NSHumanReadableCopyright</key><string>MIT License</string>
 </dict>
 </plist>
 PLIST
